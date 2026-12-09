@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#14181e">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>DSP Rack v2</title>
@@ -150,6 +152,7 @@ body.locked .lockcard{opacity:1;pointer-events:auto}
     <h1>DSP <span>Rack v2</span></h1>
     <div class="tright">
       <button class="lockbtn" id="lockBtn" aria-label="ล็อกค่า"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path id="shackle" d="M8 11V7a4 4 0 0 1 8 0"/></svg></button>
+      <button class="cbtn off hidden" id="usbBtn" title="เชื่อมต่อ ESP32 ผ่านสาย USB (Chrome/Edge บนคอมพิวเตอร์)">USB</button>
       <button class="cbtn" id="connBtn">เชื่อมต่อ</button>
     </div>
   </div>
@@ -338,7 +341,45 @@ let selCh=1,selOB=0,selIB=0;
 const NUS='6e400001-b5a3-f393-e0a9-e50e24dcca9e',RXU='6e400002-b5a3-f393-e0a9-e50e24dcca9e',TXU='6e400003-b5a3-f393-e0a9-e50e24dcca9e';
 let dev=null,rxC=null,online=false,wq=Promise.resolve(),inbuf='';
 const enc=new TextEncoder(),dec=new TextDecoder();
+/* ---------- USB (Web Serial: Chrome/Edge บนคอมพิวเตอร์) ---------- */
+let port=null,swr=null,sread=null,viaUSB=false,gotJ=false,readDone=null;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function usbReadLoop(){
+  const d=new TextDecoder();let b='';
+  try{while(port&&port.readable&&viaUSB){
+    sread=port.readable.getReader();
+    try{for(;;){const {value,done}=await sread.read();if(done)break;
+      b+=d.decode(value,{stream:true});let i;
+      while((i=b.indexOf('\n'))>=0){const l=b.slice(0,i).replace(/\r$/,'');b=b.slice(i+1);
+        // รับเฉพาะบรรทัดโปรโตคอล (ข้อความบูตหรือ log อื่นข้ามไป)
+        if(/^(J\{|M\{|K[a-z]|E[a-z])/.test(l))onLine(l);}
+      if(b.length>16000)b='';}}
+    finally{try{sread.releaseLock();}catch(e){}sread=null;}}}catch(e){}
+  if(viaUSB)usbClose(true);}
+async function usbClose(lost){
+  const was=online;viaUSB=false;rxC=null;
+  try{if(swr){await swr.write(enc.encode('app=0\n'));}}catch(e){}
+  try{if(sread)await sread.cancel();}catch(e){}
+  try{if(readDone)await readDone;}catch(e){}
+  try{if(swr)swr.releaseLock();}catch(e){}
+  try{if(port)await port.close();}catch(e){}
+  port=null;swr=null;setConn(false);if(lost&&was)msg('การเชื่อมต่อ USB หลุด',1);}
+async function connectUSB(){
+  if(online){if(viaUSB)usbClose();return;}
+  try{
+    port=await navigator.serial.requestPort();
+    await port.open({baudRate:115200});
+    // ปล่อยขา DTR/RTS ไม่ให้ค้างบอร์ดไว้ในโหมดรีเซ็ต/โหลดโปรแกรม
+    try{await port.setSignals({dataTerminalReady:false,requestToSend:false});}catch(e){}
+    swr=port.writable.getWriter();viaUSB=true;gotJ=false;dev={name:'ESP32 (USB)'};
+    readDone=usbReadLoop();msg('กำลังเชื่อมต่อผ่าน USB…',0,8000);
+    for(let i=0;i<10&&viaUSB&&!gotJ;i++){await swr.write(enc.encode('app\n'));await sleep(800);}
+    if(viaUSB&&!gotJ){await usbClose();msg('ESP32 ไม่ตอบ · ปิด Serial Monitor ใน Arduino IDE และอัปโหลดเฟิร์มแวร์เวอร์ชันล่าสุด',1,8000);}
+  }catch(e){if(port&&!viaUSB){try{await port.close();}catch(x){}port=null;}
+    msg(e&&e.name==='NotFoundError'?'ยกเลิกการเลือกพอร์ต':'เปิดพอร์ตไม่สำเร็จ: '+(e&&e.message||e)+' (ปิด Serial Monitor ก่อน)',1,8000);}}
+
 function writeLine(s){if(NATIVE){AndroidBle.write(s+'\n');return Promise.resolve();}
+  if(viaUSB){return swr?swr.write(enc.encode(s+'\n')).catch(()=>msg('ส่งค่าไม่สำเร็จ',1)):Promise.resolve();}
   const b=enc.encode(s+'\n');
   for(let i=0;i<b.length;i+=20){const part=b.slice(i,i+20);
     wq=wq.then(()=>rxC?(rxC.writeValueWithResponse?rxC.writeValueWithResponse(part):rxC.writeValue(part)):null).catch(()=>msg('ส่งค่าไม่สำเร็จ',1));}
@@ -352,7 +393,8 @@ function msg(t,bad,ms){const m=$('#msg');m.textContent=t||'';m.style.color=bad?'
 function onLine(line){
   const c=line[0];
   if(c==='M'){try{meters(JSON.parse(line.slice(1)))}catch(e){}}
-  else if(c==='J'){try{const j=JSON.parse(line.slice(1));const oldMode=S.mode;
+  else if(c==='J'){if(viaUSB&&!gotJ){gotJ=true;rxC=true;setConn(true);msg('เชื่อมต่อผ่าน USB แล้ว');}
+    try{const j=JSON.parse(line.slice(1));const oldMode=S.mode;
       Object.keys(j).forEach(k=>{S[k]=/^pn\d$/.test(k)?decodeURIComponent(j[k]):j[k];});
       if(S.mode!==oldMode)selCh=clamp(selCh,0,2);refreshUI();}catch(e){msg('อ่านค่าไม่สำเร็จ',1)}}
   else if(line==='Ksave')msg('บันทึกลงเครื่องแล้ว');
@@ -365,6 +407,7 @@ function onNotify(e){inbuf+=dec.decode(e.target.value,{stream:true});let i;while
 function setConn(ok){online=ok;document.body.classList.toggle('linked',ok);$('#conn').classList.toggle('ok',ok);
   $('#connT').textContent=ok?'เชื่อมต่อ '+(dev&&dev.name||'ESP32')+' แล้ว':'ยังไม่ได้เชื่อมต่อ';
   $('#connBtn').textContent=ok?'ตัดการเชื่อมต่อ':'เชื่อมต่อ';$('#connBtn').classList.toggle('off',ok);
+  $('#usbBtn').classList.toggle('hidden',ok||NATIVE||!navigator.serial);
   if(!ok){$('#cpu').textContent='CPU –';meters(null);}}
 async function gattConnect(){
   const srv=await dev.gatt.connect(),svc=await srv.getPrimaryService(NUS);
@@ -373,6 +416,7 @@ async function gattConnect(){
   inbuf='';wq=Promise.resolve();setConn(true);writeLine('get');}
 async function connect(){
   if(NATIVE){if(online)AndroidBle.disconnect();else{msg('กำลังค้นหา…');AndroidBle.connect();}return;}
+  if(online&&viaUSB){usbClose();return;}
   if(online){dev.gatt.disconnect();return;}
   if(!navigator.bluetooth){$('#noBle').classList.remove('hidden');return;}
   try{msg('กำลังค้นหา…');
@@ -381,7 +425,7 @@ async function connect(){
     msg('กำลังเชื่อมต่อ…');await gattConnect();msg('');
   }catch(e){msg(e&&e.name==='NotFoundError'?'ยกเลิกการเลือกอุปกรณ์':'เชื่อมต่อไม่สำเร็จ: '+(e&&e.message||e),1);}
 }
-if(!navigator.bluetooth&&!NATIVE)$('#noBle').classList.remove('hidden');
+if(!navigator.bluetooth&&!navigator.serial&&!NATIVE)$('#noBle').classList.remove('hidden');
 /* เรียกจากแอป Android */
 window.bleOnLine=l=>{if(l)onLine(l);};
 window.bleOnConnected=n=>{dev={name:n};rxC=true;setConn(true);msg('');writeLine('get');};
@@ -771,6 +815,7 @@ const rta=(()=>{
 })();
 
 $('#connBtn').onclick=connect;
+$('#usbBtn').onclick=connectUSB;
 let t0='main';try{t0=localStorage.getItem('dspTab2')||'main'}catch(e){}
 refreshUI();setConn(false);showTab(t0);
 })();

@@ -525,6 +525,7 @@ class RxCb : public BLECharacteristicCallbacks {
 
 bool serReply = false;   // กำลังตอบคำสั่งที่มาจาก Serial Monitor
 uint8_t serMeter = 0;    // 1 = พิมพ์มิเตอร์ลง Serial ต่อเนื่อง
+uint8_t serApp = 0;      // 1 = มีโปรแกรมบนคอมพิวเตอร์ต่อทาง USB: ส่ง J/M แบบเดียวกับ BLE ไม่พิมพ์ข้อความเสริม
 
 void bleSend(const String &s) {
   if (serReply) Serial.println(s);
@@ -733,6 +734,7 @@ void serHelp() {
   Serial.println(F("status          สถานะ: A2DP, BLE, CPU, บัฟเฟอร์, หน่วยความจำ"));
   Serial.println(F("show            ค่าที่ตั้งไว้ทั้งหมดแบบอ่านง่าย"));
   Serial.println(F("meter           เปิด/ปิด มิเตอร์ต่อเนื่อง (ทุก 0.5 วินาที)"));
+  Serial.println(F("app / app=0      โหมดโปรแกรมบนคอมพิวเตอร์ (หน้าเว็บต่อ USB ใช้เอง)"));
   Serial.println(F("tone / tone=440 เสียงทดสอบเข้า DAC ตรง (ไม่ผ่าน DSP) · tone=0 หยุด"));
   Serial.println(F("get             ค่าทั้งหมดแบบ JSON (เหมือนที่ส่งให้แอป)"));
   Serial.println(F("k=v&k=v         ตั้งค่า เช่น vol=-20  หรือ  x1=90&x2=3000  หรือ  c0gn=-3"));
@@ -791,7 +793,11 @@ void serialPoll() {
     if (ch != '\n' && ch != '\r') { if (buf.length() < 600) buf += ch; continue; }
     buf.trim();
     if (!buf.length()) continue;
-    Serial.print("> "); Serial.println(buf);
+    if (buf == "app" || buf == "app=1") {            // โปรแกรมบนคอมพิวเตอร์ (Chrome/Edge ผ่าน Web Serial)
+      serApp = 1; serReply = true; handleLine("get"); serReply = false; buf = ""; continue;
+    }
+    if (buf == "app=0") { serApp = 0; Serial.println("ออกจากโหมดโปรแกรม"); buf = ""; continue; }
+    if (!serApp) { Serial.print("> "); Serial.println(buf); }
     if (buf == "help" || buf == "?") serHelp();
     else if (buf == "status") serStatus();
     else if (buf == "show") serShow();
@@ -807,7 +813,8 @@ void serialPoll() {
       serReply = true;
       bool isSet = buf.indexOf('=') > 0 && !buf.startsWith("preset") && !buf.startsWith("lock") && !buf.startsWith("unlock");
       handleLine(buf);
-      if (isSet) Serial.println(locked ? "ไม่ได้ตั้งค่า: เครื่องถูกล็อก" : "OK");
+      if (isSet && !serApp) Serial.println(locked ? "ไม่ได้ตั้งค่า: เครื่องถูกล็อก" : "OK");
+      if (isSet && serApp && locked) Serial.println("Elocked");
       serReply = false;
     }
     buf = "";
@@ -826,12 +833,13 @@ void loop() {
     float in = inPeak; inPeak = 0;
     float pk[NCH], gr[NCH];
     for (int c = 0; c < NCH; c++) { pk[c] = oc[c].peak; oc[c].peak = 0; gr[c] = oc[c].grMax; oc[c].grMax = 0; }
-    if (bleConn) {
+    if (bleConn || serApp) {
       char m[200];
       snprintf(m, sizeof(m), "M{\"in\":%.1f,\"sub\":%.1f,\"mid\":%.1f,\"hi\":%.1f,\"lim_sub\":%.1f,\"lim_mid\":%.1f,\"lim_hi\":%.1f,\"cpu\":%.0f}",
                todb(in), todb(pk[0]), todb(pk[1]), todb(pk[2]),
                -todb(1 - gr[0]), -todb(1 - gr[1]), -todb(1 - gr[2]), (float)cpuLoad);
       bleSend(m);
+      if (serApp) Serial.println(m);
     }
     static uint8_t n = 0;
     if (serMeter && ++n >= 3) {   // ~0.5 วินาที
